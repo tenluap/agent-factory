@@ -12,5 +12,5 @@
     "research": { "tools": "Read, Grep, Glob, Bash, WebSearch, WebFetch" },
     "write": { "tools": "Read, Edit, Write, Bash, Grep, Glob" }
   },
-  "models": { "deep": "claude-opus-5-5", "standard": "claude-haiku-5-5" }
+  "models": { "deep": "claude-opus-5-5", "standard": "claude-sonnet-5-5" }
 }
