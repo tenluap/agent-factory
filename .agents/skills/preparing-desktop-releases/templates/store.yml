@@ -1,0 +1,167 @@
+name: store
+
+# Builds the Microsoft Store packages (MSIX, x64 + arm64) for a stable release and attaches them to the GitHub release.
+# The Store re-signs submitted packages, so they are built unsigned. Store installs update through the Store: the app's
+# Velopack updater turns itself off there because the app is not a Velopack install (ADR 0061).
+#
+#   v1.2.3          -> builds Store packages (stable only)
+#   v1.2.3-beta.1   -> skipped (the Store gets stable releases only)
+#
+# Identity (Partner Center → Product identity) lives in Oroma.App.store.parcel: Name OromaStudio.OromaStudio,
+# Publisher CN=35166900-0E4D-4D86-81E4-85E1F9CF3DF8, PublisherDisplayName Paul Ehigie.
+# The FIRST submission must be made by hand in Partner Center (listing, age rating, pricing). After that, the `submit`
+# job bundles both architectures into one .msixupload and publishes it to Store ID 9N3Q7ZVL3LQZ with the Microsoft
+# Store Developer CLI (msstore), using the "Oroma Store CI" Entra app registration. It needs the repository secrets
+# PARTNER_CENTER_TENANT_ID, PARTNER_CENTER_CLIENT_ID, PARTNER_CENTER_CLIENT_SECRET and PARTNER_CENTER_SELLER_ID, and
+# the app must be added in Partner Center (Account settings → User management → Microsoft Entra applications, role
+# Manager). Without PARTNER_CENTER_SELLER_ID the job only reports that submission is not configured.
+# Docs: https://learn.microsoft.com/windows/apps/publish/msstore-dev-cli/commands
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Store version (numeric, e.g. 1.2.3)'
+        required: true
+      submit:
+        description: 'Submit to the Microsoft Store after building'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write   # attach the MSIX files to the release
+
+jobs:
+  msix:
+    if: github.event_name == 'workflow_dispatch' || !contains(github.ref_name, '-')
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
+    runs-on: windows-latest
+    env:
+      # Parcel reads AVALONIA_TOOLS_LICENSE_KEY; the Avalonia Accelerate key is stored as ACCELERATE_LICENSE_KEY.
+      AVALONIA_TOOLS_LICENSE_KEY: ${{ secrets.ACCELERATE_LICENSE_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Restore local tools (parcel, vpk)
+        run: dotnet tool restore
+
+      - name: Fetch the bundled ffmpeg once
+        run: dotnet build src/Oroma.Render/Oroma.Render.csproj
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = if ('${{ github.event_name }}' -eq 'workflow_dispatch') { '${{ inputs.version }}' } else { '${{ github.ref_name }}'.TrimStart('v','V') }
+          if ($v -notmatch '^\d+\.\d+\.\d+$') { throw "Store version must be numeric X.Y.Z, got '$v'" }
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      # Same loose, self-contained publish as the Velopack release, so bla-agents can harden every assembly before
+      # packaging (packaging the hardened files directly, never rebuilding over them).
+      - name: Publish
+        shell: pwsh
+        run: dotnet publish src/Oroma.App -r win-${{ matrix.arch }} -c Release --self-contained -p:PublishSingleFile=false -p:PublishTrimmed=false -p:PublishReadyToRun=false -p:PublishAot=false -o artifacts/store/publish
+
+      - name: Harden
+        shell: pwsh
+        run: npx bla-agents harden artifacts/store/publish --apply
+
+      - name: Create MSIX
+        shell: pwsh
+        env:
+          PARCEL_GENERAL_VERSION: ${{ steps.ver.outputs.version }}
+        run: dotnet parcel step create-msix artifacts/store/publish "artifacts/store/OromaStudio-${{ steps.ver.outputs.version }}-${{ matrix.arch }}.msix" -p Oroma.App.store.parcel --runtime win-${{ matrix.arch }} -w
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: store-msix-${{ matrix.arch }}
+          path: artifacts/store/*.msix
+          if-no-files-found: error
+
+      - name: Attach to the GitHub release
+        if: github.event_name == 'push'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # release.yml creates the release in parallel (vpk upload github); wait for it, up to 40 minutes.
+          $tag = '${{ github.ref_name }}'
+          for ($i = 0; $i -lt 80; $i++) {
+            gh release view $tag *> $null
+            if ($LASTEXITCODE -eq 0) { break }
+            Write-Host "Waiting for release $tag to exist ($i/80)..."; Start-Sleep -Seconds 30
+          }
+          gh release upload $tag (Get-ChildItem artifacts/store/*.msix).FullName --clobber
+          if ($LASTEXITCODE -ne 0) { throw "Could not attach the MSIX files to release $tag" }
+
+  submit:
+    needs: msix
+    if: github.event_name == 'push' || inputs.submit
+    runs-on: windows-latest
+    env:
+      # Lifted to job scope so the steps' `if` can test it (a step's own env is not visible to its `if`).
+      PARTNER_CENTER_SELLER_ID: ${{ secrets.PARTNER_CENTER_SELLER_ID }}
+      STORE_PRODUCT_ID: 9N3Q7ZVL3LQZ
+    steps:
+      - name: Submission not configured
+        if: env.PARTNER_CENTER_SELLER_ID == ''
+        run: echo "::notice::PARTNER_CENTER_SELLER_ID is not set, so the MSIX files were built but not submitted to the Store."
+
+      - name: Resolve version
+        if: env.PARTNER_CENTER_SELLER_ID != ''
+        id: ver
+        shell: pwsh
+        run: |
+          $v = if ('${{ github.event_name }}' -eq 'workflow_dispatch') { '${{ inputs.version }}' } else { '${{ github.ref_name }}'.TrimStart('v','V') }
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/download-artifact@v4
+        if: env.PARTNER_CENTER_SELLER_ID != ''
+        with:
+          pattern: store-msix-*
+          path: artifacts/store/packages
+          merge-multiple: true
+
+      # One submission carries both architectures: bundle the x64 and arm64 packages into an .msixbundle, then wrap it
+      # as an .msixupload (a zip of the bundle), which msstore publish accepts.
+      - name: Bundle x64 + arm64 into an .msixupload
+        if: env.PARTNER_CENTER_SELLER_ID != ''
+        id: bundle
+        shell: pwsh
+        run: |
+          $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\makeappx.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $sdk) { throw "makeappx.exe not found in the Windows SDK" }
+          $ver = "${{ steps.ver.outputs.version }}.0"
+          $out = Join-Path $PWD 'artifacts/store/upload'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $bundle = Join-Path $out "OromaStudio-${{ steps.ver.outputs.version }}.msixbundle"
+          & $sdk.FullName bundle /d artifacts/store/packages /p $bundle /bv $ver /o
+          if ($LASTEXITCODE -ne 0) { throw "makeappx bundle failed ($LASTEXITCODE)" }
+          $zip = Join-Path $out 'upload.zip'
+          Compress-Archive -Path $bundle -DestinationPath $zip -Force
+          $upload = Join-Path $out "OromaStudio-${{ steps.ver.outputs.version }}.msixupload"
+          Move-Item $zip $upload -Force
+          "upload=$upload" >> $env:GITHUB_OUTPUT
+          "dir=$out" >> $env:GITHUB_OUTPUT
+
+      - name: Setup Microsoft Store Developer CLI
+        if: env.PARTNER_CENTER_SELLER_ID != ''
+        uses: microsoft/microsoft-store-apppublisher@v1.1
+
+      - name: Configure Microsoft Store Developer CLI
+        if: env.PARTNER_CENTER_SELLER_ID != ''
+        run: msstore reconfigure --tenantId ${{ secrets.PARTNER_CENTER_TENANT_ID }} --sellerId ${{ secrets.PARTNER_CENTER_SELLER_ID }} --clientId ${{ secrets.PARTNER_CENTER_CLIENT_ID }} --clientSecret ${{ secrets.PARTNER_CENTER_CLIENT_SECRET }}
+
+      - name: Publish to the Microsoft Store
+        if: env.PARTNER_CENTER_SELLER_ID != ''
+        run: msstore publish "${{ steps.bundle.outputs.dir }}" -i "${{ steps.bundle.outputs.upload }}" -id ${{ env.STORE_PRODUCT_ID }}

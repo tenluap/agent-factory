@@ -1,0 +1,131 @@
+name: release
+
+# Publishes a self-updating Oroma release (ADR 0061) when a version tag is pushed.
+#   v1.2.3          -> stable track
+#   v1.2.3-beta.1   -> beta track
+#   v1.2.3-alpha.1  -> alpha track
+# Each platform runs on its own OS (vpk must run on the target OS), publishes both CPU arches, hardens them with
+# bla-agents, packs each arch with Velopack into its own {os}-{arch}-{track} channel (e.g. osx-arm64-beta; Velopack
+# needs one channel per OS and arch), then uploads each channel to GitHub Releases
+# (the full archive) and to the Cloudflare R2 bucket (the live feed, which keeps only the newest release per channel).
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write   # vpk upload github creates the release for the tag
+
+jobs:
+  release:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: win
+            runner: windows-latest
+          - platform: mac
+            runner: macos-latest
+          - platform: linux
+            runner: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    env:
+      # Lifted to job scope so a step's `if` can test it (a step's own `env` is not visible to its `if`).
+      MAC_BUILD_CERT_P12_BASE64: ${{ secrets.MAC_BUILD_CERT_P12_BASE64 }}
+      TRUSTED_SIGNING_ENDPOINT: ${{ secrets.TRUSTED_SIGNING_ENDPOINT }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      # The Artifact Signing dlib runs on .NET 8, so Windows signing needs that runtime present.
+      - uses: actions/setup-dotnet@v4
+        if: matrix.platform == 'win'
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Fetch the bundled ffmpeg once
+        shell: pwsh
+        run: dotnet build src/Oroma.Render/Oroma.Render.csproj
+
+      # macOS: import the Developer ID certificates and create a notarytool profile so vpk can sign and notarize.
+      # Set these repository secrets: MAC_BUILD_CERT_P12_BASE64, MAC_INSTALLER_CERT_P12_BASE64, MAC_P12_PASSWORD,
+      # MAC_KEYCHAIN_PASSWORD, APPLE_ID, APPLE_APP_PASSWORD (an app-specific password), APPLE_TEAM_ID,
+      # MAC_SIGN_APP_IDENTITY, MAC_SIGN_INSTALL_IDENTITY. Without them the build is unsigned and Gatekeeper blocks it.
+      - name: Install Apple certificates and notary profile
+        if: matrix.platform == 'mac' && env.MAC_BUILD_CERT_P12_BASE64 != ''
+        env:
+          MAC_INSTALLER_CERT_P12_BASE64: ${{ secrets.MAC_INSTALLER_CERT_P12_BASE64 }}
+          MAC_P12_PASSWORD: ${{ secrets.MAC_P12_PASSWORD }}
+          MAC_KEYCHAIN_PASSWORD: ${{ secrets.MAC_KEYCHAIN_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          CERT_BUILD=$RUNNER_TEMP/build.p12
+          CERT_INSTALLER=$RUNNER_TEMP/installer.p12
+          KEYCHAIN=$RUNNER_TEMP/oroma-signing.keychain-db
+          echo -n "$MAC_BUILD_CERT_P12_BASE64" | base64 --decode -o "$CERT_BUILD"
+          echo -n "$MAC_INSTALLER_CERT_P12_BASE64" | base64 --decode -o "$CERT_INSTALLER"
+          security create-keychain -p "$MAC_KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$MAC_KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$CERT_BUILD" -P "$MAC_P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security import "$CERT_INSTALLER" -P "$MAC_P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security list-keychain -d user -s "$KEYCHAIN"
+          xcrun notarytool store-credentials --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --keychain "$KEYCHAIN" oroma-notary
+          echo "MAC_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
+          echo "MAC_NOTARY_PROFILE=oroma-notary" >> "$GITHUB_ENV"
+
+      # Windows: build the SignTool command for Azure Artifact Signing (Trusted Signing) from the six secrets the
+      # scripts/release/setup-windows-signing.sh wizard sets. Runs only when TRUSTED_SIGNING_ENDPOINT exists; otherwise
+      # WINDOWS_SIGN_TEMPLATE stays empty and the Windows build is unsigned. Docs:
+      # https://learn.microsoft.com/azure/trusted-signing/how-to-signing-integrations
+      - name: Set up Azure Artifact Signing (Windows)
+        if: matrix.platform == 'win' && env.TRUSTED_SIGNING_ENDPOINT != ''
+        shell: pwsh
+        env:
+          TRUSTED_SIGNING_ACCOUNT: ${{ secrets.TRUSTED_SIGNING_ACCOUNT }}
+          TRUSTED_SIGNING_PROFILE: ${{ secrets.TRUSTED_SIGNING_PROFILE }}
+        run: |
+          $deps = Join-Path $env:RUNNER_TEMP 'signdeps'
+          New-Item -ItemType Directory -Force -Path $deps | Out-Null
+          Invoke-WebRequest -Uri https://dist.nuget.org/win-x86-commandline/latest/nuget.exe -OutFile "$deps/nuget.exe"
+          & "$deps/nuget.exe" install Microsoft.Windows.SDK.BuildTools -OutputDirectory $deps -ExcludeVersion | Out-Null
+          & "$deps/nuget.exe" install Microsoft.Trusted.Signing.Client -OutputDirectory $deps -ExcludeVersion | Out-Null
+          $signtool = Get-ChildItem "$deps/Microsoft.Windows.SDK.BuildTools/bin" -Recurse -Filter signtool.exe |
+            Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1
+          $dlib = Get-ChildItem "$deps/Microsoft.Trusted.Signing.Client/bin" -Recurse -Filter Azure.CodeSigning.Dlib.dll |
+            Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1
+          if (-not $signtool -or -not $dlib) { throw "signtool.exe or Azure.CodeSigning.Dlib.dll not found under $deps" }
+          $meta = Join-Path $deps 'metadata.json'
+          @{ Endpoint = $env:TRUSTED_SIGNING_ENDPOINT; CodeSigningAccountName = $env:TRUSTED_SIGNING_ACCOUNT; CertificateProfileName = $env:TRUSTED_SIGNING_PROFILE } |
+            ConvertTo-Json | Set-Content -Encoding ascii $meta
+          # Artifact Signing certs last ~3 days, so timestamping is required for the signature to stay valid.
+          $tmpl = "`"$($signtool.FullName)`" sign /v /debug /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 /dlib `"$($dlib.FullName)`" /dmdf `"$meta`" {{file}}"
+          "WINDOWS_SIGN_TEMPLATE=$tmpl" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Windows signing template prepared."
+
+      - name: Build, harden, pack, sign and upload
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          MAC_SIGN_APP_IDENTITY: ${{ secrets.MAC_SIGN_APP_IDENTITY }}
+          MAC_SIGN_INSTALL_IDENTITY: ${{ secrets.MAC_SIGN_INSTALL_IDENTITY }}
+          # Azure Artifact Signing auth for the Windows SignTool dlib (DefaultAzureCredential). Empty on mac/linux.
+          # WINDOWS_SIGN_TEMPLATE comes from the prep step above via GITHUB_ENV, so it is not set here.
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+        run: pwsh scripts/release/velopack-release.ps1 -Platform ${{ matrix.platform }} -Tag ${{ github.ref_name }}
+
+      - name: Clean up keychain
+        if: ${{ always() && matrix.platform == 'mac' }}
+        run: security delete-keychain "$RUNNER_TEMP/oroma-signing.keychain-db" || true

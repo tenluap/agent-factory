@@ -1,0 +1,62 @@
+{
+    "GeneralSettings": {
+        "NetProjectPath": "src/Oroma.App/Oroma.App.csproj",
+        "PackageName": "OromaStudio.OromaStudio",
+        "AssemblyName": "OromaApp",
+        "ApplicationName": "Oroma Studio",
+        "Company": "Paul Ehigie",
+        "FileTypes": [
+            {
+                "Name": "Oroma Studio",
+                "Extension": "oroma",
+                "MimeType": "application/x-oroma",
+                "NormalizedExtension": "oroma"
+            }
+        ],
+        "Icon": "src/Oroma.App/Assets/AppIcon/icon-1024.png"
+    },
+    "LinuxSettings": {
+        "Maintainer": "Oroma Studio <releases@oromastudio.com>",
+        "DesktopCategory": "Graphics",
+        "CreateBinSymlink": "True",
+        "AppIcon": "src/Oroma.App/Assets/AppIcon/icon-1024.png"
+    },
+    "Win32Settings": {
+        "SignInstaller": "False",
+        "MsixPublisher": "CN=35166900-0E4D-4D86-81E4-85E1F9CF3DF8",
+        "InstallerIcon": "src/Oroma.App/Assets/AppIcon/app.ico"
+    },
+    "MacOsSettings": {
+        "CreateBundle": true,
+        "BundleIdentifier": "com.oromastudio.oroma",
+        "TeamId": "ANC89826ST",
+        "BundleResourcePatterns": [
+            "licenses/**/*",
+            "skills/**/*",
+            "examples/**/*",
+            "docs/**/*",
+            "*.md",
+            "*.txt",
+            "*.yml",
+            "*.plist",
+            "COPYING*"
+        ],
+        "SigningCredentialsType": "KeyChainIdentity",
+        "SignDmg": "True",
+        "SigningIdentity": "Developer ID Application: Paul Ehigie (ANC89826ST)",
+        "NotaryCredentialsType": "KeyChainProfile",
+        "NotaryKeychainProfile": "OromaNotary",
+        "AppIcon": "src/Oroma.App/Assets/AppIcon/app.icns"
+    },
+    "PublishSettings": {
+        "Configuration": "Release",
+        "PublishSingleFile": "True",
+        "PublishTrimmed": "True",
+        "PublishAot": "True",
+        "PublishReadyToRun": "True",
+        "PublishSelfContained": "True",
+        "ExtraBuildProperties": {
+            "SelfContained": "true"
+        }
+    }
+}
